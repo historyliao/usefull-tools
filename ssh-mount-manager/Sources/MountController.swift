@@ -59,7 +59,14 @@ final class MountController: ObservableObject {
         }
     }
 
-    func mount(_ spec: MountSpec) {
+    func mount(_ definition: MountSpec) {
+        let spec: MountSpec
+        do {
+            spec = try store.resolvedSpec(definition)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
         store.appendEvent("mount \(spec.name) 请求")
         failures[spec.id] = nil
         statuses[spec.id] = .mounting
@@ -140,7 +147,14 @@ final class MountController: ObservableObject {
         }
     }
 
-    func handleSaved(_ updated: MountSpec, previous: MountSpec?) {
+    func handleSaved(_ definition: MountSpec, previous: MountSpec?) {
+        let updated: MountSpec
+        do {
+            updated = try store.resolvedSpec(definition)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
         guard let previous else {
             store.appendEvent("save \(updated.name) 新建定义")
             return
@@ -192,7 +206,12 @@ final class MountController: ObservableObject {
 
     func remove(_ spec: MountSpec) {
         let wasMounted = status(of: spec).isMounted || engine.runningProcessID(spec.id) != nil
-        store.remove(id: spec.id)
+        do {
+            try store.remove(id: spec.id)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
         statuses[spec.id] = nil
         logs[spec.id] = nil
         failures[spec.id] = nil

@@ -9,6 +9,7 @@ struct EditSheet: View {
 
     @State private var name: String
     @State private var target: String
+    @State private var targetRef: String
     @State private var port: String
     @State private var remotePath: String
     @State private var mountPoint: String
@@ -21,6 +22,7 @@ struct EditSheet: View {
         self.onSaved = onSaved
         _name = State(initialValue: original?.name ?? "")
         _target = State(initialValue: original?.target ?? "")
+        _targetRef = State(initialValue: original?.targetRef ?? "")
         _port = State(initialValue: original?.port.map(String.init) ?? "")
         _remotePath = State(initialValue: original?.remotePath ?? "")
         _mountPoint = State(initialValue: original?.mountPoint ?? "~/mnt/")
@@ -35,11 +37,32 @@ struct EditSheet: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 row("名称", binding: $name, hint: "这条挂载的标识，如 taishan-docs；用于日志文件名与菜单栏显示")
-                row("SSH 目标", binding: $target, hint: "user@host 或 ~/.ssh/config 别名，如 lyy@hhdev")
-                row("端口", binding: $port, hint: "留空用默认 22；hhdev 这类要填 12880")
+                GridRow {
+                    Text("SSH 目标").frame(width: 80, alignment: .trailing)
+                    Picker("", selection: $targetRef) {
+                        Text("自定义").tag("")
+                        ForEach(store.targets) { target in
+                            Text("\(target.name) · \(target.displayTarget)").tag(target.name)
+                        }
+                        if !targetRef.isEmpty, store.target(named: targetRef) == nil {
+                            Text("\(targetRef)（目标不存在）").tag(targetRef)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                if targetRef.isEmpty {
+                    row("地址", binding: $target, hint: "user@host 或 ~/.ssh/config 别名，如 lyy@hhdev")
+                    row("端口", binding: $port, hint: "留空遵循 SSH config，未配置时使用 22")
+                    row("私钥", binding: $identity, hint: "可留空，如 ~/.ssh/id_rsa")
+                } else if let selected = store.target(named: targetRef) {
+                    GridRow {
+                        Text("解析为").frame(width: 80, alignment: .trailing)
+                        Text("\(selected.displayTarget) · 私钥：\(selected.identity ?? "默认")")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 row("远端路径", binding: $remotePath, hint: "/data/lyy/taishan/docs")
                 row("本地挂载点", binding: $mountPoint, hint: "~/mnt/remote-docs")
-                row("私钥", binding: $identity, hint: "可留空，如 ~/.ssh/id_rsa")
                 row("额外选项", binding: $options, hint: "可留空；多个用逗号分隔")
             }
 
@@ -61,7 +84,7 @@ struct EditSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("保存") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(name.isEmpty || target.isEmpty || remotePath.isEmpty || mountPoint.isEmpty)
+                    .disabled(name.isEmpty || (targetRef.isEmpty && target.isEmpty) || remotePath.isEmpty || mountPoint.isEmpty)
             }
         }
         .padding(20)
@@ -85,25 +108,40 @@ struct EditSheet: View {
             error = "已存在同名挂载：\(trimmedName)"
             return
         }
-        if !port.isEmpty, let value = Int(port), value <= 0 || value > 65535 {
+        let portText = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        if targetRef.isEmpty, !portText.isEmpty, !(Int(portText).map { (1...65535).contains($0) } ?? false) {
             error = "端口不合法"
             return
         }
         let trimmedIdentity = identity.trimmingCharacters(in: .whitespaces)
-        let spec = MountSpec(
+        var spec = MountSpec(
             id: original?.id ?? UUID(),
             name: trimmedName,
             target: target.trimmingCharacters(in: .whitespaces),
-            port: Int(port),
+            port: Int(portText),
             remotePath: remotePath.trimmingCharacters(in: .whitespaces),
             mountPoint: mountPoint.trimmingCharacters(in: .whitespaces),
             identity: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
             extraOptions: options
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+                .filter { !$0.isEmpty },
+            targetRef: targetRef.isEmpty ? nil : targetRef
         )
-        store.upsert(spec)
+        do {
+            if targetRef.isEmpty {
+                try SSHTarget(name: "custom", target: spec.target, port: spec.port).validate()
+            } else {
+                let resolved = try store.resolvedSpec(spec)
+                spec.target = resolved.target
+                spec.port = resolved.port
+                spec.identity = resolved.identity
+            }
+            try store.upsert(spec)
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
         onSaved(spec)
         dismiss()
     }

@@ -27,6 +27,7 @@ make build          # 只构建到 /tmp/ssh-mount-manager-build（刻意不落�
 make install        # 构建 + 停旧实例 + 安装到 /Applications + 注册，并移除仓库内的构建副本
 make run            # 等价于 make install 后打开 /Applications 里的那份
 make cli            # 安装后用无界面模式列出所有挂载
+make test           # 验证旧配置兼容、SSH 目标复用与 CLI
 ```
 
 说明：只有 `/Applications` 那一份会被注册进 LaunchServices。构建产物默认输出到 `/tmp/ssh-mount-manager-build/`（该目录不被 Spotlight 索引，且 `build.sh` 结束时会主动注销），避免启动台出现第二份同名应用。
@@ -63,6 +64,8 @@ make install        # 1. 构建并覆盖安装
 - 菜单栏图标：对每条挂载一键挂载/卸载，另可打开主窗口
 - 「退出时卸载全部」默认勾选，取消勾选则退出后挂载保留
 - SSH 目标支持 `user@host`，也支持 `~/.ssh/config` 里的别名（如 `lyy@hhdev`）
+- 工具栏「SSH 目标」可集中管理地址、端口、私钥和公共 `-o` 选项；添加/编辑挂载时可下拉引用，也可继续使用「自定义」。原有挂载无需迁移，定义和 ID 保持兼容。
+- 公共目标的修改在下次挂载时生效，不会自动重挂正在使用的卷；目标仍被挂载定义引用时禁止删除。端口留空时遵循 SSH config。挂载自己的额外选项追加在公共选项之后。
 - 挂载点在 Finder 里是**普通目录**而不是“卷”（DiskArbitration 不注册它），用 `⌘⇧G` 输入路径，或把目录拖进 Finder 侧边栏收藏
 - **卸载 vs 删除**：卸载只停止挂载，定义保留（随时可再挂）；删除会先卸载、再删掉定义，并把**空的**本地挂载点目录一并清理（目录非空则保留并提示，避免误删你自己的内容）
 - CLI 支持 `--dir <path>`（或环境变量 `SPM_DIR`）指定状态目录，默认 `~/.ssh-mount-manager`，便于脚本化与隔离测试
@@ -76,14 +79,22 @@ BIN="/Applications/SSH Mount Manager.app/Contents/MacOS/SSHMountManager"
 "$BIN" --cli add --name taishan-docs --target lyy@hhdev --port 12880 \
        --remote /data/lyy/taishan/docs --mountpoint ~/mnt/remote-docs --identity ~/.ssh/id_rsa
 "$BIN" --cli edit --name taishan-docs --remote /data/lyy/taishan/docs2
+"$BIN" --cli targets add --name hhdev --target lyy@hhdev --port 12880 --identity ~/.ssh/id_rsa
+"$BIN" --cli targets list
+"$BIN" --cli add --name shared-docs --target-ref hhdev --remote /data/docs --mountpoint ~/mnt/shared-docs
+"$BIN" --cli targets edit --name hhdev --target lyy@new-host
+"$BIN" --cli targets remove hhdev  # 被引用时拒绝删除
 "$BIN" --cli mount <name> | unmount <name> | force-unmount <name> | remove <name>
 ```
+
+引用公共目标时不能单独覆盖端口、私钥；用 `edit --name N --target user@host` 可切回自定义。目标配置独立保存在 `targets.json`，管理目标不会改写原有挂载定义；配置读取或保存失败时会报错，不会用空列表覆盖损坏的配置。
 
 ## 文件位置
 
 ```text
 ~/.ssh-mount-manager/
   ├── mounts.json      挂载定义
+  ├── targets.json     可复用的 SSH 目标
   ├── events.log       操作与结果（mount/unmount/edit/force 的请求与结果）
   └── logs/<名称>.log   每条挂载的 sshfs 输出
 ```

@@ -1,5 +1,48 @@
 import Foundation
 
+struct SSHTarget: Codable, Identifiable, Hashable {
+    var name: String
+    var target: String
+    var port: Int?
+    var identity: String?
+    var extraOptions: [String] = []
+
+    var id: String { name }
+
+    var displayTarget: String {
+        guard let port else { return target }
+        return "\(target):\(port)"
+    }
+
+    func validate() throws {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        guard !name.isEmpty, name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw TargetError.invalid("名称只允许字母、数字、点、下划线和连字符")
+        }
+        guard !target.isEmpty, !target.hasPrefix("-"),
+              target.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw TargetError.invalid("SSH 目标应为 user@host 或 SSH config 别名")
+        }
+        if let port, !(1...65535).contains(port) {
+            throw TargetError.invalid("端口必须在 1–65535 之间")
+        }
+    }
+}
+
+enum TargetError: LocalizedError {
+    case invalid(String)
+    case missing(String)
+    case inUse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid(let message): return message
+        case .missing(let name): return "SSH 目标不存在：\(name)"
+        case .inUse(let names): return "SSH 目标仍被挂载引用：\(names)"
+        }
+    }
+}
+
 struct MountSpec: Codable, Identifiable, Hashable {
     var id: UUID = UUID()
     var name: String
@@ -9,6 +52,7 @@ struct MountSpec: Codable, Identifiable, Hashable {
     var mountPoint: String
     var identity: String?
     var extraOptions: [String] = []
+    var targetRef: String?
 
     var displayTarget: String {
         guard let port, port != 22 else { return target }

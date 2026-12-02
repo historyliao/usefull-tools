@@ -4,11 +4,13 @@ import SwiftUI
 enum SheetMode: Identifiable {
     case add
     case edit(MountSpec)
+    case targets
 
     var id: String {
         switch self {
         case .add: return "add"
         case .edit(let spec): return spec.id.uuidString
+        case .targets: return "targets"
         }
     }
 }
@@ -32,7 +34,7 @@ struct ContentView: View {
             Divider()
             statusBar
         }
-        .frame(minWidth: 900, minHeight: 580)
+        .frame(minWidth: 1120, minHeight: 580)
         .sheet(item: $sheet) { mode in
             switch mode {
             case .add:
@@ -44,6 +46,8 @@ struct ContentView: View {
                     controller.handleSaved(saved, previous: spec)
                 }
                     .environmentObject(store)
+            case .targets:
+                TargetsSheet().environmentObject(store)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .addMount)) { _ in
@@ -104,6 +108,12 @@ struct ContentView: View {
             Divider().frame(height: 18)
 
             Button {
+                sheet = .targets
+            } label: {
+                Label("SSH 目标", systemImage: "server.rack")
+            }
+
+            Button {
                 guard let spec = selectedSpec else { return }
                 controller.openInFinder(spec)
             } label: {
@@ -157,7 +167,7 @@ struct ContentView: View {
             .width(min: 120, ideal: 160)
 
             TableColumn("SSH 目标") { spec in
-                Text(spec.displayTarget)
+                Text(store.displayTarget(spec))
             }
             .width(min: 140, ideal: 200)
 
@@ -242,7 +252,7 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack {
-            Text(controller.message.isEmpty ? "就绪" : controller.message)
+            Text(store.configError ?? (controller.message.isEmpty ? "就绪" : controller.message))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()

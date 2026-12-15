@@ -44,13 +44,15 @@ func forwardArgs(f config.Forward) []string {
 }
 
 func expand(path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
 		home, err := os.UserHomeDir()
 		if err == nil {
 			if path == "~" {
 				return home
 			}
-			return filepath.Join(home, strings.TrimPrefix(path, "~/"))
+			rest := strings.TrimPrefix(path, "~/")
+			rest = strings.TrimPrefix(rest, `~\`)
+			return filepath.Join(home, rest)
 		}
 	}
 	return path

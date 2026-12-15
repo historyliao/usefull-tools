@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="spm-token" content="__SPM_TOKEN__">
+  <title>SSH Proxy Manager</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">⇄</span>
+      <div>
+        <h1>SSH Proxy Manager</h1>
+        <p class="sub">本地隧道工作台 · 浏览器界面</p>
+      </div>
+    </div>
+    <div class="kernel" id="kernel">
+      <span class="dot" id="kernel-dot"></span>
+      <span id="kernel-text">正在连接内核…</span>
+    </div>
+    <button class="btn ghost" id="btn-exit" title="关闭所有隧道并退出">退出</button>
+  </header>
+
+  <main class="shell">
+    <section class="toolbar">
+      <input id="filter" class="filter" type="search" placeholder="按名称 / 目标 / 转发过滤…" autocomplete="off" spellcheck="false">
+      <div class="actions">
+        <button class="btn" id="btn-start-all">全部启动</button>
+        <button class="btn" id="btn-stop-all">全部停止</button>
+        <button class="btn" id="btn-targets">SSH 目标</button>
+        <button class="btn primary" id="btn-new">＋ 新建代理 <kbd>Ctrl N</kbd></button>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="list-pane">
+        <div id="groups"></div>
+        <div class="empty" id="empty" hidden>
+          <div class="empty-icon">⇄</div>
+          <h2>还没有隧道</h2>
+          <p>新建一条正向或反向代理，或者先在「SSH 目标」里保存一台常用机器。</p>
+          <button class="btn primary" id="btn-empty-new">新建第一条代理</button>
+        </div>
+      </section>
+
+      <aside class="side-pane">
+        <div class="side-head">
+          <h2 id="detail-name">未选择</h2>
+          <span class="state stopped" id="detail-state">—</span>
+        </div>
+        <div class="detail-body" id="detail-body">
+          <p class="muted">选择左侧的一条代理查看详情与日志。</p>
+        </div>
+        <div class="log-head">
+          <h3>日志</h3>
+          <div class="log-actions">
+            <label class="check"><input type="checkbox" id="log-follow" checked> 跟随</label>
+            <button class="icon-btn" id="log-refresh" title="刷新日志">刷新</button>
+          </div>
+        </div>
+        <pre class="log" id="log">（暂无日志）</pre>
+      </aside>
+    </div>
+  </main>
+
+  <div class="toasts" id="toasts"></div>
+
+  <div class="overlay" id="proxy-modal" hidden>
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="proxy-title">
+      <header class="modal-head">
+        <h2 id="proxy-title">新建代理</h2>
+        <button class="icon-btn" data-close="proxy-modal" aria-label="关闭">✕</button>
+      </header>
+      <div class="modal-body">
+        <div class="form-error" id="proxy-error" hidden></div>
+
+        <div class="grid two">
+          <label class="field">
+            <span>名称</span>
+            <input id="f-name" placeholder="chrome-9223" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="field">
+            <span>方向</span>
+            <div class="segmented" id="f-direction">
+              <button type="button" data-dir="reverse" class="active">反向 · -R</button>
+              <button type="button" data-dir="forward">正向 · -L / -D</button>
+            </div>
+          </div>
+        </div>
+        <p class="hint" id="f-direction-hint">远端端口 → 本机服务：端口开在 SSH 服务器上，真正的服务在你本机。</p>
+
+        <div class="section-title">SSH 目标</div>
+        <div class="grid two">
+          <label class="field">
+            <span>复用已保存的目标</span>
+            <select id="f-target"></select>
+          </label>
+          <label class="field" id="f-identity-wrap">
+            <span>私钥（可选）</span>
+            <input id="f-identity" placeholder="~/.ssh/id_rsa" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="grid three" id="f-custom">
+          <label class="field"><span>用户</span><input id="f-user" placeholder="lyy" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>主机</span><input id="f-host" placeholder="hhdev 或 1.2.3.4" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>SSH 端口</span><input id="f-port" type="number" min="1" max="65535" value="22"></label>
+        </div>
+
+        <div class="section-title">转发规则</div>
+        <div class="forward-head" id="forward-head">
+          <span>类型</span><span>监听地址</span><span>端口</span><span></span><span>目标地址</span><span>目标端口</span><span></span>
+        </div>
+        <div id="forward-list" class="forward-list"></div>
+        <button type="button" class="btn small" id="btn-add-forward">＋ 添加一条</button>
+
+        <div class="grid three">
+          <label class="field">
+            <span>重启策略</span>
+            <select id="f-restart">
+              <option value="on-failure">失败时重试（推荐）</option>
+              <option value="always">总是重试</option>
+              <option value="never">从不重试</option>
+            </select>
+          </label>
+          <div class="field check-field">
+            <span>启动内核时</span>
+            <label class="check"><input type="checkbox" id="f-autostart" checked> 自动拉起这条代理</label>
+          </div>
+        </div>
+
+        <div class="preview">
+          <div class="preview-head">将要执行的命令</div>
+          <code id="f-preview">—</code>
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn ghost" data-close="proxy-modal">取消</button>
+        <button class="btn primary" id="btn-save-proxy">保存</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="overlay" id="targets-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="targets-title">
+      <header class="modal-head">
+        <h2 id="targets-title">SSH 目标</h2>
+        <button class="icon-btn" data-close="targets-modal" aria-label="关闭">✕</button>
+      </header>
+      <div class="modal-body">
+        <p class="hint">目标可以单独保存一次，多条代理直接复用。改完目标后，引用它的代理需要重启才生效。</p>
+        <div id="target-list" class="target-list"></div>
+        <div class="section-title" id="target-form-title">新建目标</div>
+        <div class="form-error" id="target-error" hidden></div>
+        <div class="grid four">
+          <label class="field"><span>名称</span><input id="t-name" placeholder="hhdev" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>用户</span><input id="t-user" placeholder="lyy" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>主机</span><input id="t-host" placeholder="hhdev 或 1.2.3.4" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>端口</span><input id="t-port" type="number" min="1" max="65535" value="22"></label>
+        </div>
+        <div class="grid two">
+          <label class="field"><span>私钥（可选）</span><input id="t-identity" placeholder="~/.ssh/id_rsa" autocomplete="off" spellcheck="false"></label>
+          <div class="field check-field">
+            <span>&nbsp;</span>
+            <div class="inline-actions">
+              <button class="btn" id="btn-save-target">保存目标</button>
+              <button class="btn ghost" id="btn-reset-target">重置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
@@ -69,6 +68,7 @@ func SaveState(path string, runtimes map[string]Runtime) error {
 
 type Lock struct {
 	file *os.File
+	plat *platLock
 }
 
 func AcquireLock(path string) (*Lock, error) {
@@ -79,22 +79,24 @@ func AcquireLock(path string) (*Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	plat, err := lockFile(file)
+	if err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("另一个 manager 正在运行（%s 已被锁定）", path)
 	}
 	if err := file.Truncate(0); err == nil {
 		_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
 	}
-	return &Lock{file: file}, nil
+	return &Lock{file: file, plat: plat}, nil
 }
 
 func (l *Lock) Release() {
 	if l == nil || l.file == nil {
 		return
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	unlockFile(l.file, l.plat)
 	_ = l.file.Close()
+	l.file = nil
 }
 
 type Event struct {

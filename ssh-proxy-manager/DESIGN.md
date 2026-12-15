@@ -285,3 +285,28 @@ App 用 SwiftUI，`build.sh` 手工组装 `.app` 并把 Go 内核打进 `Content
 - `-D` 是本地 SOCKS 端口，字段语义与 `-L`/`-R` 不同，UI 上要区分；
 - guard 若被 `SIGKILL`，ssh 会成为孤儿，manager 停止时需用记录的 ssh pid 兜底清理；
 - 只认自己拉起的隧道，不纳管已有进程（例如 tmux 里手工起的隧道）。
+
+## 十三、Windows 10 实现要点
+
+Windows 与 Unix 的进程/信号模型差异很大，因此平台相关部分放在 build tag 后面
+（`internal/supervisor/proc_windows.go`、`internal/guard/run_windows.go`、
+`internal/control/transport_windows.go`、`internal/store/lock_windows.go`），
+核心状态机、退避、日志、配置格式完全共用。
+
+| 主题 | Unix | Windows |
+| --- | --- | --- |
+| 生命周期兜底 | death pipe EOF + 进程组 SIGTERM/SIGKILL | Job Object（`KILL_ON_JOB_CLOSE`）+ guard 监视父进程 |
+| 停止 | `kill(-pgid, TERM)` → 5s → `KILL` | `TerminateJobObject` / `taskkill /T /F` |
+| 控制通道 | `control.sock`（0600） | `127.0.0.1:随机端口` + `control.json` 里的随机 token |
+| 单实例锁 | `flock` | `LockFileEx` |
+| 进程身份 | `ps` / sysctl，pid + 启动时间 + cmdline | `OpenProcess` + `GetProcessTimes`；cmdline 留空，两项校验 |
+| 界面 | SwiftUI App | 内核内置 HTTP 服务 + 浏览器（`spm ui` / `spm web`） |
+
+Windows 的 guard 启动 ssh 前会等 manager 写一个 go 文件：manager 先把 guard
+放进 Job，再放行 ssh，保证 ssh 一定继承 Job。guard 自己再给 ssh 套一个
+`KILL_ON_JOB_CLOSE` 的 Job，作为 manager Job 创建失败时的兜底；同时
+`OpenProcess` + `WaitForSingleObject` 监视 manager，双保险。
+
+浏览器界面只绑定回环地址，首页要求 URL 里的随机 token，API 要求
+`X-SPM-Token` 头并拒绝跨源请求；关标签不等于退出（与 macOS 关窗口语义一致），
+界面里的「退出」走 `shutdown` 命令收走全部隧道。

@@ -10,9 +10,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
@@ -22,9 +23,10 @@ import (
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/store"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/supervisor"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/tui"
+	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/webui"
 )
 
-const version = "0.1.0"
+const version = "0.3.0"
 
 type paths struct {
 	dir    string
@@ -50,6 +52,10 @@ func resolvePaths(dir string) paths {
 		if home, err := os.UserHomeDir(); err == nil {
 			dir = filepath.Join(home, strings.TrimPrefix(dir, "~/"))
 		}
+	} else if strings.HasPrefix(dir, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			dir = filepath.Join(home, strings.TrimPrefix(dir, `~\`))
+		}
 	}
 	return paths{
 		dir:    dir,
@@ -68,7 +74,20 @@ func sshBin() string {
 	return "ssh"
 }
 
+func warnMissingSSH() {
+	if _, err := exec.LookPath(sshBin()); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: PATH 里找不到 %q，隧道会启动失败。\n", sshBin())
+		if runtime.GOOS == "windows" {
+			fmt.Fprintln(os.Stderr, "Windows 10 请在「设置 → 应用 → 可选功能」里安装 OpenSSH 客户端，或用环境变量 SPM_SSH_BIN 指向 ssh.exe。")
+		}
+	}
+}
+
 func main() {
+	if guiMode && len(os.Args) < 2 {
+		// GUI 子系统构建（无控制台）默认直接进界面。
+		os.Args = append(os.Args, "ui")
+	}
 	if len(os.Args) < 2 {
 		os.Exit(runTUI(""))
 	}
@@ -78,7 +97,11 @@ func main() {
 	case "run":
 		os.Exit(cmdRun(os.Args[2:]))
 	case "ui":
-		os.Exit(cmdUI())
+		os.Exit(cmdUI(os.Args[2:]))
+	case "web":
+		os.Exit(cmdWeb(os.Args[2:]))
+	case "shutdown":
+		os.Exit(cmdShutdown(os.Args[2:]))
 	case "start", "stop", "restart":
 		os.Exit(cmdControl(os.Args[1], os.Args[2:]))
 	case "create", "add":
@@ -110,7 +133,9 @@ func usage() {
 用法:
   spm                              打开 TUI（终端界面）
   spm run                          无界面 supervisor，界面 App 与脚本都靠它托管隧道
-  spm ui                           打开 SSH Proxy Manager 界面 App
+  spm ui                           macOS 打开 App；Windows/Linux 打开浏览器界面
+  spm web [--no-open] [--port N]   启动本地界面（内核 + 浏览器工作台）
+  spm shutdown                     让运行中的 manager 收走全部隧道并退出
   spm create --name N --ssh U@H[:P] -R bind:port:dest:port ...
   spm list [--json]                查看定义与运行态
   spm delete <name>                删除定义
@@ -148,6 +173,9 @@ func flagDir(args []string) string {
 
 func exitWithError(err error) int {
 	fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+	if guiMode {
+		notifyError(err.Error())
+	}
 	return 1
 }
 
@@ -157,11 +185,23 @@ func newManager(p paths) (*supervisor.Manager, error) {
 
 func cmdGuard(args []string) int {
 	name := ""
+	statusPath := ""
+	goPath := ""
+	parentPID := 0
 	var argv []string
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--name" && i+1 < len(args):
 			name = args[i+1]
+			i++
+		case args[i] == "--status-file" && i+1 < len(args):
+			statusPath = args[i+1]
+			i++
+		case args[i] == "--go-file" && i+1 < len(args):
+			goPath = args[i+1]
+			i++
+		case args[i] == "--parent-pid" && i+1 < len(args):
+			parentPID, _ = strconv.Atoi(args[i+1])
 			i++
 		case args[i] == "--":
 			argv = args[i+1:]
@@ -172,7 +212,13 @@ func cmdGuard(args []string) int {
 		fmt.Fprintln(os.Stderr, "guard: 缺少 -- 之后的命令")
 		return 2
 	}
-	return guard.Run(guard.Options{Name: name, Argv: argv})
+	return guard.Run(guard.Options{
+		Name:       name,
+		StatusPath: statusPath,
+		GoPath:     goPath,
+		ParentPID:  parentPID,
+		Argv:       argv,
+	})
 }
 
 type multiFlag []string
@@ -533,7 +579,7 @@ func cmdLogs(args []string) int {
 	p := resolvePaths(*dir)
 	path := logging.Path(p.logs, rest[0])
 	if *follow {
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		ctx, stop := signal.NotifyContext(context.Background(), daemonSignals()...)
 		defer stop()
 		return exitWithError(logging.Follow(ctx, path, os.Stdout))
 	}
@@ -559,6 +605,7 @@ func cmdRun(args []string) int {
 
 func runHeadless(dir string, watchStdin bool) int {
 	p := resolvePaths(dir)
+	warnMissingSSH()
 	lock, err := store.AcquireLock(p.lock)
 	if err != nil {
 		return exitWithError(err)
@@ -585,7 +632,7 @@ func runHeadless(dir string, watchStdin bool) int {
 	}
 	defer srv.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), daemonSignals()...)
 	defer stop()
 	if watchStdin {
 		go func() {
@@ -596,28 +643,11 @@ func runHeadless(dir string, watchStdin bool) int {
 	}
 	fmt.Println("supervisor 已启动，Ctrl-C 退出（退出会关闭所有隧道）")
 	fmt.Printf("控制通道: %s\n", srv.Path())
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				added, removed, changed := mgr.ReloadDefinitions()
-				for _, name := range added {
-					fmt.Printf("配置同步: 新增 %s（未自动启动）\n", name)
-				}
-				for _, name := range changed {
-					fmt.Printf("配置同步: %s 定义已更新\n", name)
-				}
-				for _, name := range removed {
-					fmt.Printf("配置同步: %s 已从配置移除并停止\n", name)
-				}
-			}
-		}
-	}()
-	<-ctx.Done()
+	go watchConfigChanges(ctx, mgr)
+	select {
+	case <-ctx.Done():
+	case <-srv.ShutdownRequested():
+	}
 	fmt.Println("正在关闭所有隧道…")
 	mgr.Shutdown()
 	fmt.Println("已全部关闭")
@@ -626,6 +656,7 @@ func runHeadless(dir string, watchStdin bool) int {
 
 func runTUI(dir string) int {
 	p := resolvePaths(dir)
+	warnMissingSSH()
 	lock, err := store.AcquireLock(p.lock)
 	if err != nil {
 		return exitWithError(err)
@@ -654,6 +685,7 @@ func runTUI(dir string) int {
 		LogDir:   p.logs,
 		StateDir: p.dir,
 		Version:  version,
+		Shutdown: srv.ShutdownRequested(),
 	})
 }
 
@@ -669,7 +701,7 @@ func cmdControl(action string, args []string) int {
 		return 2
 	}
 	p := resolvePaths(*dir)
-	resp, err := control.Call(control.SocketPath(p.dir), control.Request{Cmd: action, Name: rest[0]})
+	resp, err := control.Call(p.dir, control.Request{Cmd: action, Name: rest[0]})
 	if err != nil {
 		return exitWithError(err)
 	}
@@ -677,7 +709,10 @@ func cmdControl(action string, args []string) int {
 	return 0
 }
 
-func cmdUI() int {
+func cmdUI(args []string) int {
+	if runtime.GOOS != "darwin" {
+		return cmdWeb(args)
+	}
 	path := appPath()
 	if path == "" {
 		fmt.Fprintln(os.Stderr, "错误: 找不到 SSH Proxy Manager.app，先执行 ssh-proxy-manager/build.sh 构建，或用 SPM_APP 指定路径")
@@ -688,6 +723,138 @@ func cmdUI() int {
 	}
 	fmt.Printf("已打开 %s\n", path)
 	return 0
+}
+
+func cmdShutdown(args []string) int {
+	fs := flag.NewFlagSet("shutdown", flag.ExitOnError)
+	dir := fs.String("dir", "", "状态目录")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	p := resolvePaths(*dir)
+	resp, err := control.Call(p.dir, control.Request{Cmd: "shutdown"})
+	if err != nil {
+		return exitWithError(err)
+	}
+	if resp.Message != "" {
+		fmt.Println(resp.Message)
+	}
+	return 0
+}
+
+// cmdWeb 是 Windows / Linux 上的图形界面：内核 + 本地 HTTP 界面，浏览器只是显示器。
+func cmdWeb(args []string) int {
+	fs := flag.NewFlagSet("web", flag.ExitOnError)
+	dir := fs.String("dir", "", "状态目录")
+	noOpen := fs.Bool("no-open", false, "不自动打开浏览器")
+	port := fs.Int("port", webui.DefaultPort, "界面端口（被占用时自动顺延）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	p := resolvePaths(*dir)
+	warnMissingSSH()
+
+	lock, err := store.AcquireLock(p.lock)
+	if err != nil {
+		// 已经有界面在跑：直接把它打开，不重复启动内核。
+		if ep, readErr := webui.ReadEndpoint(p.dir); readErr == nil && webui.Healthy(ep.URL) {
+			if !*noOpen {
+				_ = openURL(ep.URL)
+			}
+			fmt.Printf("界面已在运行: %s\n", ep.URL)
+			return 0
+		}
+		return exitWithError(err)
+	}
+	defer lock.Release()
+
+	mgr, err := newManager(p)
+	if err != nil {
+		return exitWithError(err)
+	}
+	defer mgr.Shutdown()
+
+	if cleaned := mgr.Reconcile(); len(cleaned) > 0 {
+		fmt.Printf("已回收上一轮残留: %s\n", strings.Join(cleaned, ", "))
+	}
+	for _, err := range mgr.StartAutostart() {
+		fmt.Fprintf(os.Stderr, "启动失败: %v\n", err)
+	}
+
+	srv, err := control.Serve(p.dir, mgr, version)
+	if err != nil {
+		return exitWithError(err)
+	}
+	defer srv.Close()
+
+	web, err := webui.Serve(p.dir, mgr, version, *port)
+	if err != nil {
+		return exitWithError(err)
+	}
+	defer web.Close()
+
+	if !*noOpen {
+		if err := openURL(web.URL()); err != nil {
+			fmt.Fprintf(os.Stderr, "无法自动打开浏览器: %v\n", err)
+			if guiMode {
+				notifyError("无法自动打开浏览器，请手动访问：\n" + web.URL())
+			}
+		}
+	}
+	fmt.Printf("界面已启动: %s\n", web.URL())
+	fmt.Println("保持这个窗口运行。退出方式：界面右上角「退出」、Ctrl-C，或直接关闭这个窗口（隧道会被一并收走）。")
+
+	ctx, stop := signal.NotifyContext(context.Background(), daemonSignals()...)
+	defer stop()
+	go watchConfigChanges(ctx, mgr)
+	select {
+	case <-ctx.Done():
+	case <-web.Done():
+	case <-srv.ShutdownRequested():
+	}
+	fmt.Println("正在关闭所有隧道…")
+	web.Close()
+	srv.Close()
+	mgr.Shutdown()
+	fmt.Println("已全部关闭")
+	return 0
+}
+
+// watchConfigChanges 让长期运行的 manager 收敛外部对 config.json 的改动
+// （例如另一个终端执行 spm create/delete），界面与 run 共用。
+func watchConfigChanges(ctx context.Context, mgr *supervisor.Manager) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			added, removed, changed := mgr.ReloadDefinitions()
+			for _, name := range added {
+				fmt.Printf("配置同步: 新增 %s（未自动启动）\n", name)
+			}
+			for _, name := range changed {
+				fmt.Printf("配置同步: %s 定义已更新\n", name)
+			}
+			for _, name := range removed {
+				fmt.Printf("配置同步: %s 已从配置移除并停止\n", name)
+			}
+		}
+	}
+}
+
+func openURL(url string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", url)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	return cmd.Start()
 }
 
 func appPath() string {

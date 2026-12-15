@@ -1,17 +1,16 @@
 package supervisor
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
@@ -38,6 +37,7 @@ type instance struct {
 	guard     *exec.Cmd
 	done      chan struct{}
 	deathW    *os.File
+	plat      *platInstance
 	gen       int
 	attempts  int
 	startedAt time.Time
@@ -58,6 +58,7 @@ type Manager struct {
 	events    chan store.Event
 	emitter   func(store.Event)
 	closing   bool
+	closed    chan struct{}
 }
 
 func New(cfgPath, statePath, eventsPath, logDir, sshBin string) (*Manager, error) {
@@ -144,6 +145,8 @@ func (m *Manager) Definition(name string) (config.Definition, bool) {
 }
 
 func (m *Manager) AddDefinition(def config.Definition) error {
+	// 先把磁盘上的外部改动并进来，避免用旧的 m.cfg 覆盖掉 CLI 刚写入的定义。
+	m.ReloadDefinitions()
 	def = config.Normalize(def)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -169,6 +172,7 @@ func (m *Manager) AddDefinition(def config.Definition) error {
 }
 
 func (m *Manager) UpdateDefinition(def config.Definition) error {
+	m.ReloadDefinitions()
 	def = config.Normalize(def)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -197,6 +201,7 @@ func (m *Manager) UpdateDefinition(def config.Definition) error {
 }
 
 func (m *Manager) DeleteDefinition(name string) error {
+	m.ReloadDefinitions()
 	m.mu.Lock()
 	_, ok := m.instances[name]
 	m.mu.Unlock()
@@ -232,6 +237,7 @@ func (m *Manager) Targets() []config.SSHTarget {
 }
 
 func (m *Manager) AddTarget(target config.SSHTarget) error {
+	m.ReloadDefinitions()
 	target = config.NormalizeSSHTarget(target)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -250,6 +256,7 @@ func (m *Manager) AddTarget(target config.SSHTarget) error {
 }
 
 func (m *Manager) UpdateTarget(target config.SSHTarget) error {
+	m.ReloadDefinitions()
 	target = config.NormalizeSSHTarget(target)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -268,6 +275,7 @@ func (m *Manager) UpdateTarget(target config.SSHTarget) error {
 }
 
 func (m *Manager) DeleteTarget(name string) error {
+	m.ReloadDefinitions()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	previous := append([]config.SSHTarget(nil), m.cfg.Targets...)
@@ -385,7 +393,7 @@ func (m *Manager) Stop(name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("隧道 %q 不存在", name)
 	}
-	active := stateActive(inst.runtime.State) || inst.guard != nil
+	active := stateActive(inst.runtime.State) || inst.guard != nil || inst.plat != nil
 	if !active {
 		inst.gen++
 		inst.runtime.State = store.StateStopped
@@ -401,30 +409,38 @@ func (m *Manager) Stop(name string) error {
 	sshPID := inst.runtime.PID
 	done := inst.done
 	deathW := inst.deathW
+	plat := inst.plat
 	inst.guard = nil
 	inst.done = nil
 	inst.deathW = nil
+	inst.plat = nil
 	inst.runtime.State = store.StateStopping
 	m.mu.Unlock()
 	m.persist()
 
-	if guard != nil && guardPID > 0 {
-		_ = syscall.Kill(-guardPID, syscall.SIGTERM)
+	// Windows 上 Job 一旦终止，guard 与 ssh 会被一起收走；Unix 上是空操作。
+	jobTerminated := terminateJob(plat)
+	if jobTerminated {
+		waitDone(done, 2*time.Second)
+	}
+	if guard != nil && guardPID > 0 && processAlive(guardPID) {
+		_ = terminateTree(guardPID, false)
 		if !waitDone(done, 6*time.Second) && processAlive(guardPID) {
-			_ = syscall.Kill(-guardPID, syscall.SIGKILL)
+			_ = terminateTree(guardPID, true)
 			waitGone(guardPID, 2*time.Second)
 		}
 	}
 	if sshPID > 0 && processAlive(sshPID) {
-		_ = syscall.Kill(-sshPID, syscall.SIGTERM)
+		_ = terminateTree(sshPID, false)
 		if !waitGone(sshPID, 3*time.Second) {
-			_ = syscall.Kill(-sshPID, syscall.SIGKILL)
+			_ = terminateTree(sshPID, true)
 			waitGone(sshPID, time.Second)
 		}
 	}
 	if deathW != nil {
 		_ = deathW.Close()
 	}
+	closeJob(plat)
 
 	m.mu.Lock()
 	inst.runtime.State = store.StateStopped
@@ -461,13 +477,19 @@ func (m *Manager) StopAll() []error {
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	if m.closing {
+		done := m.closed
 		m.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
 	m.closing = true
+	m.closed = make(chan struct{})
+	done := m.closed
 	names := make([]string, 0, len(m.instances))
 	for name, inst := range m.instances {
-		if stateActive(inst.runtime.State) || inst.guard != nil {
+		if stateActive(inst.runtime.State) || inst.guard != nil || inst.plat != nil {
 			names = append(names, name)
 		}
 	}
@@ -478,6 +500,7 @@ func (m *Manager) Shutdown() {
 		_ = m.Stop(name)
 	}
 	m.persist()
+	close(done)
 }
 
 func (m *Manager) Reconcile() []string {
@@ -600,57 +623,84 @@ func (m *Manager) spawn(inst *instance, gen int) error {
 	}
 	_ = logging.Append(logPath, fmt.Sprintf("# %s 启动: %s", time.Now().Format(time.RFC3339), strings.Join(sshcmd.Args(m.sshBin, resolved), " ")))
 
-	deathR, deathW, err := os.Pipe()
+	runDir := filepath.Join(filepath.Dir(m.statePath), "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return m.failSpawn(inst, gen, err)
+	}
+	nonce := fmt.Sprintf("%s.%d", def.Name, time.Now().UnixNano())
+	statusPath := filepath.Join(runDir, nonce+".status")
+	goPath := filepath.Join(runDir, nonce+".go")
+	defer func() {
+		_ = os.Remove(statusPath)
+		// go 文件由 guard 读到后自己删除；如果这里抢着删，慢启动的 guard
+		// 可能再也看不到放行信号。
+	}()
+
+	deathR, deathW, err := newDeathPipe()
 	if err != nil {
 		return m.failSpawn(inst, gen, err)
 	}
-	statusR, statusW, err := os.Pipe()
-	if err != nil {
-		_ = deathR.Close()
-		_ = deathW.Close()
-		return m.failSpawn(inst, gen, err)
-	}
+	defer func() {
+		if deathR != nil {
+			_ = deathR.Close()
+		}
+		if deathW != nil {
+			_ = deathW.Close()
+		}
+	}()
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		_ = deathR.Close()
-		_ = deathW.Close()
-		_ = statusR.Close()
-		_ = statusW.Close()
 		return m.failSpawn(inst, gen, err)
 	}
 
 	argv := sshcmd.Args(m.sshBin, resolved)
-	guardArgv := append([]string{"__guard", "--name", def.Name, "--"}, argv...)
+	guardArgv := []string{
+		"__guard",
+		"--name", def.Name,
+		"--status-file", statusPath,
+		"--go-file", goPath,
+		"--parent-pid", strconv.Itoa(os.Getpid()),
+		"--",
+	}
+	guardArgv = append(guardArgv, argv...)
 	cmd := exec.Command(execPath, guardArgv...)
-	cmd.ExtraFiles = []*os.File{deathR, statusW}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureGuardCommand(cmd, deathR)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		_ = deathR.Close()
-		_ = deathW.Close()
-		_ = statusR.Close()
-		_ = statusW.Close()
 		return m.failSpawn(inst, gen, err)
 	}
 	_ = logFile.Close()
-	_ = deathR.Close()
-	_ = statusW.Close()
-	sshPID := readStatusPID(statusR, spawnStatusTimeout)
-	_ = statusR.Close()
+	if deathR != nil {
+		_ = deathR.Close()
+		deathR = nil
+	}
+	plat := attachGuard(cmd)
+	// guard 会等到这个文件出现才启动 ssh；Job 已经先套好，ssh 一定在里面。
+	if err := os.WriteFile(goPath, []byte("go\n"), 0o600); err != nil {
+		_ = terminateTree(cmd.Process.Pid, true)
+		closeJob(plat)
+		return m.failSpawn(inst, gen, err)
+	}
+	sshPID := waitStatusFile(statusPath, spawnStatusTimeout)
 
 	m.mu.Lock()
 	if m.closing || inst.gen != gen {
 		m.mu.Unlock()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		_ = deathW.Close()
+		_ = terminateTree(cmd.Process.Pid, true)
+		closeJob(plat)
+		if deathW != nil {
+			_ = deathW.Close()
+		}
 		return nil
 	}
 	done := make(chan struct{})
 	inst.guard = cmd
 	inst.done = done
 	inst.deathW = deathW
+	inst.plat = plat
+	deathW = nil // 所有权移交给 instance，由 Stop/handleExit 关闭
 	inst.startedAt = time.Now()
 	inst.runtime.State = store.StateRunning
 	inst.runtime.GuardPID = cmd.Process.Pid
@@ -690,6 +740,12 @@ func (m *Manager) handleExit(inst *instance, gen, code, signal int, cause error)
 	if inst.deathW != nil {
 		_ = inst.deathW.Close()
 		inst.deathW = nil
+	}
+	plat := inst.plat
+	inst.plat = nil
+	if plat != nil {
+		// guard 已经退出；关掉 Job 兜底收走可能残留的 ssh。
+		defer closeJob(plat)
 	}
 	inst.guard = nil
 	inst.done = nil
@@ -831,31 +887,26 @@ func isBusy(err error) bool {
 	return false
 }
 
-func readStatusPID(file *os.File, timeout time.Duration) int {
-	result := make(chan int, 1)
-	go func() {
-		reader := bufio.NewReader(file)
-		line, _ := reader.ReadString('\n')
-		pid, err := strconv.Atoi(strings.TrimSpace(line))
-		if err != nil {
-			pid = 0
+// waitStatusFile 等 guard 把 ssh pid 写进状态文件；超时返回 0。
+func waitStatusFile(path string, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			// guard 一次写入 "pid\n"；只有看到完整行才认，避免读到半个数字。
+			if strings.HasSuffix(string(data), "\n") {
+				line := strings.TrimSpace(string(data))
+				pid, err := strconv.Atoi(line)
+				if err != nil {
+					return 0
+				}
+				return pid
+			}
 		}
-		result <- pid
-	}()
-	select {
-	case pid := <-result:
-		return pid
-	case <-time.After(timeout):
-		return 0
+		if time.Now().After(deadline) {
+			return 0
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func waitGone(pid int, timeout time.Duration) bool {
@@ -883,28 +934,6 @@ func waitDone(done chan struct{}, timeout time.Duration) bool {
 	}
 }
 
-func startTimeOf(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
-	out, err := exec.Command("/bin/ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func cmdlineOf(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
-	out, err := exec.Command("/bin/ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // killRecorded 只在 pid、启动时间、cmdline 三者全部对得上时才动手，
 // 避免 PID 复用后误杀无关进程；旧版本 state 里没有 cmdline 时退化为两项校验。
 func killRecorded(pid int, recordedStart, recordedCmdline string) bool {
@@ -917,11 +946,11 @@ func killRecorded(pid int, recordedStart, recordedCmdline string) bool {
 	if recordedCmdline != "" && cmdlineOf(pid) != recordedCmdline {
 		return false
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	_ = terminateTree(pid, false)
 	if waitGone(pid, 3*time.Second) {
 		return true
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	_ = terminateTree(pid, true)
 	waitGone(pid, time.Second)
 	return !processAlive(pid)
 }
@@ -942,22 +971,6 @@ func backoffDelay(b config.Backoff, attempt int) time.Duration {
 		delay = b.Max
 	}
 	return time.Duration(delay) * time.Second
-}
-
-func exitStatusOf(err error) (int, int) {
-	if err == nil {
-		return 0, 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return -1, int(status.Signal())
-		}
-		if code := exitErr.ExitCode(); code >= 0 {
-			return code, 0
-		}
-	}
-	return -1, 0
 }
 
 func exitMessage(code, signal int, cause error) string {

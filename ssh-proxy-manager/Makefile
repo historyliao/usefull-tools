@@ -5,7 +5,7 @@ BIN := $(INSTALLED)/Contents/MacOS/SSHProxyManager
 SPM := $(INSTALLED)/Contents/MacOS/spm
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-.PHONY: build run install test clean cli
+.PHONY: build run install test clean cli win
 
 build:
 	./build.sh "$(STAGE)"
@@ -25,6 +25,9 @@ test:
 
 cli: install
 	"$(SPM)" list
+
+win:
+	./build-windows.sh
 
 clean:
 	@rm -rf "$(STAGE)" && echo "removed $(STAGE)"

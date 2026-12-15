@@ -1,3 +1,5 @@
+//go:build !windows
+
 package supervisor_test
 
 import (

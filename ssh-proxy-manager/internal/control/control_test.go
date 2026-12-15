@@ -1,3 +1,5 @@
+//go:build !windows
+
 package control_test
 
 import (
@@ -108,9 +110,9 @@ func alive(pid int) bool {
 	return pid > 0 && syscall.Kill(pid, 0) == nil
 }
 
-func runtimeOf(t *testing.T, path, name string) (config.Definition, string, int) {
+func runtimeOf(t *testing.T, dir, name string) (config.Definition, string, int) {
 	t.Helper()
-	resp, err := control.Call(path, control.Request{Cmd: "list"})
+	resp, err := control.Call(dir, control.Request{Cmd: "list"})
 	if err != nil {
 		t.Fatalf("list 失败: %v", err)
 	}
@@ -132,9 +134,7 @@ func TestControlChannelDrivesManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	path := control.SocketPath(dir)
-
-	ping, err := control.Call(path, control.Request{Cmd: "ping"})
+	ping, err := control.Call(dir, control.Request{Cmd: "ping"})
 	if err != nil {
 		t.Fatalf("ping 失败: %v", err)
 	}
@@ -143,10 +143,10 @@ func TestControlChannelDrivesManager(t *testing.T) {
 	}
 
 	def := reverseProxy("web-9223")
-	if _, err := control.Call(path, control.Request{Cmd: "add", Definition: &def}); err != nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "add", Definition: &def}); err != nil {
 		t.Fatalf("add 失败: %v", err)
 	}
-	got, state, pid := runtimeOf(t, path, def.Name)
+	got, state, pid := runtimeOf(t, dir, def.Name)
 	if state != "stopped" || pid != 0 {
 		t.Fatalf("新增后不应运行: state=%s pid=%d", state, pid)
 	}
@@ -154,16 +154,16 @@ func TestControlChannelDrivesManager(t *testing.T) {
 		t.Fatalf("方向未落库: %+v", got)
 	}
 
-	if _, err := control.Call(path, control.Request{Cmd: "start", Name: def.Name}); err != nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "start", Name: def.Name}); err != nil {
 		t.Fatalf("start 失败: %v", err)
 	}
-	_, state, pid = runtimeOf(t, path, def.Name)
+	_, state, pid = runtimeOf(t, dir, def.Name)
 	if state != "running" || !alive(pid) {
 		t.Fatalf("start 后未运行: state=%s pid=%d", state, pid)
 	}
 	first := pid
 
-	logs, err := control.Call(path, control.Request{Cmd: "logs", Name: def.Name, Lines: 20})
+	logs, err := control.Call(dir, control.Request{Cmd: "logs", Name: def.Name, Lines: 20})
 	if err != nil {
 		t.Fatalf("logs 失败: %v", err)
 	}
@@ -171,10 +171,10 @@ func TestControlChannelDrivesManager(t *testing.T) {
 		t.Fatalf("日志内容异常: %+v", logs.Logs)
 	}
 
-	if _, err := control.Call(path, control.Request{Cmd: "restart", Name: def.Name}); err != nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "restart", Name: def.Name}); err != nil {
 		t.Fatalf("restart 失败: %v", err)
 	}
-	_, state, pid = runtimeOf(t, path, def.Name)
+	_, state, pid = runtimeOf(t, dir, def.Name)
 	if state != "running" || !alive(pid) {
 		t.Fatalf("restart 后未运行: state=%s pid=%d", state, pid)
 	}
@@ -183,15 +183,15 @@ func TestControlChannelDrivesManager(t *testing.T) {
 	}
 	second := pid
 
-	if _, err := control.Call(path, control.Request{Cmd: "stop", Name: def.Name}); err != nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "stop", Name: def.Name}); err != nil {
 		t.Fatalf("stop 失败: %v", err)
 	}
 	waitFor(t, 5*time.Second, "stop 后进程退出", func() bool { return !alive(second) })
-	if _, state, _ = runtimeOf(t, path, def.Name); state != "stopped" {
+	if _, state, _ = runtimeOf(t, dir, def.Name); state != "stopped" {
 		t.Fatalf("stop 后状态应为 stopped，实际 %s", state)
 	}
 
-	if _, err := control.Call(path, control.Request{Cmd: "delete", Name: def.Name}); err != nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "delete", Name: def.Name}); err != nil {
 		t.Fatalf("delete 失败: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "config.json")); err != nil {
@@ -205,15 +205,15 @@ func TestControlChannelDrivesManager(t *testing.T) {
 		t.Fatalf("delete 后配置里仍存在: %s", data)
 	}
 
-	if _, err := control.Call(path, control.Request{Cmd: "start", Name: "不存在的隧道"}); err == nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "start", Name: "不存在的隧道"}); err == nil {
 		t.Fatal("对不存在的隧道 start 应当报错")
 	}
-	if _, err := control.Call(path, control.Request{Cmd: "nope"}); err == nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "nope"}); err == nil {
 		t.Fatal("未知命令应当报错")
 	}
 
 	srv.Close()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
+	if _, err := os.Stat(control.SocketPath(dir)); !os.IsNotExist(err) {
 		t.Fatalf("Close 后 socket 未清理: %v", err)
 	}
 }
@@ -221,7 +221,7 @@ func TestControlChannelDrivesManager(t *testing.T) {
 // 控制通道不可用时客户端要给出明确错误，而不是挂住。
 func TestCallWithoutManager(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := control.Call(control.SocketPath(dir), control.Request{Cmd: "ping"}); err == nil {
+	if _, err := control.Call(dir, control.Request{Cmd: "ping"}); err == nil {
 		t.Fatal("manager 未运行时应当报错")
 	}
 }

@@ -32,6 +32,8 @@ type Options struct {
 	LogDir   string
 	StateDir string
 	Version  string
+	// Shutdown 由外部强制收摊时关闭（例如另一个终端执行 spm shutdown）。
+	Shutdown <-chan struct{}
 }
 
 type field struct {
@@ -99,6 +101,17 @@ type opMsg struct {
 func Run(opts Options) int {
 	model := newModel(opts)
 	program := tea.NewProgram(model, tea.WithAltScreen())
+	if opts.Shutdown != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-opts.Shutdown:
+				program.Quit()
+			case <-done:
+			}
+		}()
+	}
 	if _, err := program.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "TUI 运行失败: %v\n", err)
 		return 1

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
@@ -16,13 +16,11 @@ import (
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/supervisor"
 )
 
-const (
-	SocketName  = "control.sock"
-	callTimeout = 60 * time.Second
-)
+const callTimeout = 60 * time.Second
 
-func SocketPath(dir string) string {
-	return filepath.Join(dir, SocketName)
+// EndpointPath 返回控制通道端点路径（Unix 是 socket，Windows 是端点描述文件），用于展示与排障。
+func EndpointPath(dir string) string {
+	return endpointPath(dir)
 }
 
 type Request struct {
@@ -31,11 +29,15 @@ type Request struct {
 	Lines      int                `json:"lines,omitempty"`
 	Definition *config.Definition `json:"definition,omitempty"`
 	Target     *config.SSHTarget  `json:"target,omitempty"`
+	Token      string             `json:"token,omitempty"`
 }
 
 type Row struct {
-	Definition config.Definition `json:"definition"`
-	Runtime    store.Runtime     `json:"runtime"`
+	Definition      config.Definition `json:"definition"`
+	Runtime         store.Runtime     `json:"runtime"`
+	TargetLabel     string            `json:"target_label,omitempty"`
+	DirectionLabel  string            `json:"direction_label,omitempty"`
+	ForwardsDisplay string            `json:"forwards_display,omitempty"`
 }
 
 type Response struct {
@@ -50,36 +52,37 @@ type Response struct {
 }
 
 type Server struct {
-	path     string
-	listener net.Listener
-	mgr      *supervisor.Manager
-	version  string
-	closed   chan struct{}
+	path      string
+	token     string
+	listener  net.Listener
+	mgr       *supervisor.Manager
+	version   string
+	closed    chan struct{}
+	shutdown  chan struct{}
+	shutOnce  sync.Once
+	closeOnce sync.Once
+	cleanup   func()
 }
 
-// Serve 在 dir 下监听控制通道；manager 进程退出时由 Close 清理 socket 文件。
+// Serve 在 dir 下监听控制通道；manager 进程退出时由 Close 清理端点。
 func Serve(dir string, mgr *supervisor.Manager, version string) (*Server, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	path := SocketPath(dir)
-	if len(path) > 100 {
-		return nil, fmt.Errorf("控制通道路径过长（unix socket 上限 104 字节）: %s", path)
-	}
-	if conn, err := net.DialTimeout("unix", path, 300*time.Millisecond); err == nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("控制通道 %s 已被占用", path)
-	}
-	_ = os.Remove(path)
-	listener, err := net.Listen("unix", path)
+	listener, path, token, cleanup, err := listenEndpoint(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = listener.Close()
-		return nil, err
+	srv := &Server{
+		path:     path,
+		token:    token,
+		listener: listener,
+		mgr:      mgr,
+		version:  version,
+		closed:   make(chan struct{}),
+		shutdown: make(chan struct{}),
+		cleanup:  cleanup,
 	}
-	srv := &Server{path: path, listener: listener, mgr: mgr, version: version, closed: make(chan struct{})}
 	go srv.loop()
 	return srv, nil
 }
@@ -88,15 +91,20 @@ func (s *Server) Path() string {
 	return s.path
 }
 
+// ShutdownRequested 在收到 shutdown 命令、内核开始收摊时关闭，
+// 供 spm web / spm run 的主循环退出（命令本身不依赖调用方还活着）。
+func (s *Server) ShutdownRequested() <-chan struct{} {
+	return s.shutdown
+}
+
 func (s *Server) Close() {
-	select {
-	case <-s.closed:
-		return
-	default:
-	}
-	close(s.closed)
-	_ = s.listener.Close()
-	_ = os.Remove(s.path)
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		_ = s.listener.Close()
+		if s.cleanup != nil {
+			s.cleanup()
+		}
+	})
 }
 
 func (s *Server) loop() {
@@ -118,19 +126,39 @@ func (s *Server) loop() {
 				_ = json.NewEncoder(conn).Encode(Response{Error: fmt.Sprintf("请求解析失败: %v", err)})
 				return
 			}
-			_ = json.NewEncoder(conn).Encode(s.handle(req))
+			if s.token != "" && req.Token != s.token {
+				_ = json.NewEncoder(conn).Encode(Response{Error: "控制通道凭证不匹配"})
+				return
+			}
+			resp := s.handle(req)
+			_ = json.NewEncoder(conn).Encode(resp)
+			if strings.EqualFold(strings.TrimSpace(req.Cmd), "shutdown") && resp.OK {
+				s.shutOnce.Do(func() { close(s.shutdown) })
+			}
 		}()
 	}
 }
 
 func (s *Server) handle(req Request) Response {
-	switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
+	return Dispatch(s.mgr, s.version, req)
+}
+
+// Dispatch 是控制通道与本地 HTTP 界面共用的命令分发入口。
+func Dispatch(mgr *supervisor.Manager, version string, req Request) Response {
+	cmd := strings.ToLower(strings.TrimSpace(req.Cmd))
+	switch cmd {
 	case "ping":
-		return Response{OK: true, Version: s.version, ManagerPID: os.Getpid()}
-	case "list":
-		rows := make([]Row, 0)
-		for _, row := range s.mgr.Rows() {
-			rows = append(rows, Row{Definition: row.Definition, Runtime: row.Runtime})
+		return Response{OK: true, Version: version, ManagerPID: os.Getpid()}
+	case "list", "snapshot":
+		rows := buildRows(mgr)
+		if cmd == "snapshot" {
+			return Response{
+				OK:         true,
+				Version:    version,
+				ManagerPID: os.Getpid(),
+				Rows:       rows,
+				Targets:    mgr.Targets(),
+			}
 		}
 		return Response{OK: true, Rows: rows}
 	case "logs":
@@ -141,7 +169,7 @@ func (s *Server) handle(req Request) Response {
 		if lines <= 0 {
 			lines = 200
 		}
-		tail, err := logging.Tail(s.mgr.LogPath(req.Name), lines)
+		tail, err := logging.Tail(mgr.LogPath(req.Name), lines)
 		if err != nil {
 			return Response{Error: err.Error()}
 		}
@@ -150,35 +178,35 @@ func (s *Server) handle(req Request) Response {
 		if req.Name == "" {
 			return Response{Error: "缺少 name"}
 		}
-		if err := s.operate(req.Cmd, req.Name); err != nil {
+		if err := operate(mgr, cmd, req.Name); err != nil {
 			return Response{Error: err.Error()}
 		}
-		return Response{OK: true, Message: fmt.Sprintf("%s 已%s", req.Name, actionLabel(req.Cmd))}
+		return Response{OK: true, Message: fmt.Sprintf("%s 已%s", req.Name, actionLabel(cmd))}
 	case "add", "update":
 		if req.Definition == nil {
 			return Response{Error: "缺少 definition"}
 		}
 		var err error
-		if req.Cmd == "add" {
-			err = s.mgr.AddDefinition(*req.Definition)
+		if cmd == "add" {
+			err = mgr.AddDefinition(*req.Definition)
 		} else {
-			err = s.mgr.UpdateDefinition(*req.Definition)
+			err = mgr.UpdateDefinition(*req.Definition)
 		}
 		if err != nil {
 			return Response{Error: err.Error()}
 		}
 		return Response{OK: true, Message: fmt.Sprintf("%s 已保存", req.Definition.Name)}
 	case "targets":
-		return Response{OK: true, Targets: s.mgr.Targets()}
+		return Response{OK: true, Targets: mgr.Targets()}
 	case "target-add", "target-update":
 		if req.Target == nil {
 			return Response{Error: "缺少 target"}
 		}
 		var err error
-		if req.Cmd == "target-add" {
-			err = s.mgr.AddTarget(*req.Target)
+		if cmd == "target-add" {
+			err = mgr.AddTarget(*req.Target)
 		} else {
-			err = s.mgr.UpdateTarget(*req.Target)
+			err = mgr.UpdateTarget(*req.Target)
 		}
 		if err != nil {
 			return Response{Error: err.Error()}
@@ -188,28 +216,42 @@ func (s *Server) handle(req Request) Response {
 		if req.Name == "" {
 			return Response{Error: "缺少 name"}
 		}
-		if err := s.mgr.DeleteTarget(req.Name); err != nil {
+		if err := mgr.DeleteTarget(req.Name); err != nil {
 			return Response{Error: err.Error()}
 		}
 		return Response{OK: true, Message: fmt.Sprintf("SSH 目标 %s 已删除", req.Name)}
 	case "shutdown":
-		go s.mgr.Shutdown()
+		go mgr.Shutdown()
 		return Response{OK: true, Message: "manager 正在退出"}
 	default:
 		return Response{Error: fmt.Sprintf("未知命令 %q", req.Cmd)}
 	}
 }
 
-func (s *Server) operate(cmd, name string) error {
+func buildRows(mgr *supervisor.Manager) []Row {
+	rows := make([]Row, 0)
+	for _, row := range mgr.Rows() {
+		rows = append(rows, Row{
+			Definition:      row.Definition,
+			Runtime:         row.Runtime,
+			TargetLabel:     mgr.TargetLabel(row.Definition),
+			DirectionLabel:  row.Definition.DirectionLabel(),
+			ForwardsDisplay: row.Definition.ForwardsDisplay(),
+		})
+	}
+	return rows
+}
+
+func operate(mgr *supervisor.Manager, cmd, name string) error {
 	switch cmd {
 	case "start":
-		return s.mgr.Start(name)
+		return mgr.Start(name)
 	case "stop":
-		return s.mgr.Stop(name)
+		return mgr.Stop(name)
 	case "restart":
-		return s.mgr.Restart(name)
+		return mgr.Restart(name)
 	default:
-		return s.mgr.DeleteDefinition(name)
+		return mgr.DeleteDefinition(name)
 	}
 }
 
@@ -226,12 +268,13 @@ func actionLabel(cmd string) string {
 	}
 }
 
-func Call(path string, req Request) (Response, error) {
-	conn, err := net.DialTimeout("unix", path, 3*time.Second)
+func Call(dir string, req Request) (Response, error) {
+	conn, token, err := dialEndpoint(dir, 3*time.Second)
 	if err != nil {
-		return Response{}, fmt.Errorf("manager 未运行（控制通道 %s 不可用）", path)
+		return Response{}, fmt.Errorf("manager 未运行（控制通道 %s 不可用）", endpointPath(dir))
 	}
 	defer conn.Close()
+	req.Token = token
 	_ = conn.SetDeadline(time.Now().Add(callTimeout))
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return Response{}, err

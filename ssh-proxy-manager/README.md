@@ -1,11 +1,38 @@
 # ssh-proxy-manager (spm)
 
-管理 `ssh -N -R 127.0.0.1:9223:127.0.0.1:9222 lyy@hhdev` 这类隧道：**原生 macOS 界面 App + Go 内核**。
+管理 `ssh -N -R 127.0.0.1:9223:127.0.0.1:9222 lyy@hhdev` 这类隧道：**Go 内核 + macOS 原生 App / Windows 10 本地浏览器工作台**。
 代理分**正向代理**（本地端口 → 远端服务）和**反向代理**（远端端口 → 本机服务）两类。
 
 打开界面就开工作台，退出界面就把所有隧道一起收走——界面进程崩了也一样（内核靠 stdin 断裂感知）。
 
 设计取舍与不变量见 [DESIGN.md](DESIGN.md)。
+
+## Windows 10 版
+
+同一套 Go 内核可以直接跑在 Windows 10 x64 上。界面不是原生窗口，而是内核自己托管的
+本地浏览器工作台（只监听 `127.0.0.1`，带随机访问 token）；生命周期用 Windows
+**Job Object** 绑定：manager 正常退出、被任务管理器结束、控制台窗口被关掉，guard 与
+ssh 都会一起被系统收走，不留孤儿进程。
+
+```bash
+./build-windows.sh
+# dist/ssh-proxy-manager-windows-amd64-0.3.0.zip
+```
+
+解压后双击 `SSH Proxy Manager.exe`（无控制台）或 `Start Console Version.cmd`
+（保留控制台，方便排障）。包内 `README-Windows.txt` 有完整的中文说明、OpenSSH /
+ssh-agent 配置和常见问题。
+
+与 macOS 版的差异：
+
+- 界面在浏览器里；关闭浏览器标签**不等于**退出，点界面右上角「退出」才会断开全部隧道。
+  再次双击 `SSH Proxy Manager.exe` 会重新打开已有界面，不会重复启动内核。
+- 无控制台版在后台运行；想随时看到内核输出就用 `Start Console Version.cmd`，
+  关掉控制台窗口等于收走全部隧道。
+- 控制通道用 `127.0.0.1` 随机端口 + token（`control.json`），Windows 不需要 Unix socket。
+- `ssh` 需要是 Windows 10 可选功能里的 OpenSSH 客户端，或用 `SPM_SSH_BIN` 指定。
+
+![Windows 10 浏览器工作台](docs/windows-ui.png)
 
 ## 安装
 
@@ -256,7 +283,9 @@ spm target remove <name>                                  # 仍被引用时会�
 
 | 命令 | 说明 |
 | --- | --- |
-| `spm ui` | 打开界面 App |
+| `spm ui` | macOS：打开界面 App；Windows/Linux：打开本地浏览器工作台 |
+| `spm web [--no-open] [--port N]` | 启动内核 + 本地 HTTP 界面（默认端口 17890，被占用时顺延） |
+| `spm shutdown` | 让运行中的内核收走全部隧道并退出 |
 | `spm run [--watch-stdin]` | 无界面内核（后台托管隧道）；`--watch-stdin` 供界面托管用 |
 | `spm`（或 `spm tui`） | 终端界面（备用） |
 | `spm start\|stop\|restart <name>` | 让运行中的内核启停某条代理 |
@@ -329,10 +358,13 @@ spm create --name anvil-s3 \
   ├── state.json       运行态：state/pid/proc_start_time/proc_cmdline/restarts/last_error…
   ├── events.jsonl     事件流：start/stop/exit/restart/failed
   ├── logs/<name>.log  每个隧道一份，首行是完整的 ssh 命令行
-  ├── control.sock     控制通道，界面/CLI 与运行中的内核通信
+  ├── control.sock     控制通道（Windows 上是 control.json：回环地址 + token）
+  ├── ui.json          Windows/Linux 浏览器界面的地址与 token（退出时删除）
   ├── kernel.log        界面托管内核时的输出与退出原因
   └── lock             单实例锁
 ```
+
+Windows 上路径是 `%USERPROFILE%\.ssh-proxy-manager\`，`~` / `~\` 都会展开到用户目录。
 
 状态机为 `stopped → starting → running → stopping → stopped`，异常分支 `restarting(backoff)` 与 `failed`，
 只有 supervisor 写运行态，TUI 只发命令。

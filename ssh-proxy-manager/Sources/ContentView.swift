@@ -81,6 +81,16 @@ struct ContentView: View {
             Button("全部停止") { state.stopAll() }
                 .disabled(!state.kernelReady || state.runningCount == 0)
             Button {
+                state.toggleOSAutostart()
+            } label: {
+                Label(state.osAutostart ? "开机自启：开" : "开机自启：关",
+                      systemImage: state.osAutostart ? "power.circle.fill" : "power.circle")
+            }
+            .disabled(!state.kernelReady)
+            .help(state.osAutostart
+                  ? "已开启：登录 macOS 后自动启动并恢复隧道。点击关闭。"
+                  : "开启后，登录 macOS 时自动启动内核并恢复隧道。")
+            Button {
                 state.managingTargets = true
             } label: {
                 Label("SSH 目标", systemImage: "server.rack")

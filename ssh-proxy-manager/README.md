@@ -52,9 +52,10 @@ ssh-agent 配置和常见问题。
 
 ### 电脑重启后自动恢复
 
-界面右上角有「**开机自启**」开关（Windows 写 HKCU Run 注册表键，macOS 写 LaunchAgent，
-Linux 写 XDG autostart，均不需要管理员权限）。开启后登录系统时会自动启动内核并按
-`autostart` 拉起隧道，**不弹浏览器**；之后双击 exe 会直接打开已有界面。
+Windows 浏览器界面和 macOS 原生 App 里都有「**开机自启**」开关
+（Windows 写 HKCU Run 注册表键，macOS 写 LaunchAgent，Linux 写 XDG autostart，
+均不需要管理员权限）。开启后登录系统时会自动启动内核并按 `autostart` 拉起隧道；
+Windows 上**不弹浏览器**（之后双击 exe 会直接打开已有界面），macOS 会正常打开 App 窗口。
 
 启动时会用「pid + 进程创建时间 + 命令行」三元组清理上一轮残留（reconcile），不会误伤无关进程。
 

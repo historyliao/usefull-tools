@@ -343,4 +343,6 @@ Windows 的 guard 启动 ssh 前会等 manager 写一个 go 文件：manager 先
 `--no-open` 让开机拉起的内核静默恢复隧道（不弹浏览器）；用户之后双击 exe 时，
 `cmdWeb` 发现锁与 `ui.json` 都健在就直接打开已有界面。界面右上角的
 「开机自启」开关通过控制通道 `os-autostart-on / os-autostart-off` 命令操作，
-状态随 `snapshot` 返回。开机启动路径上既有 reconcile 仍负责清理上一轮残留。
+状态随 `snapshot` / `list` 返回。macOS 原生 App 的工具栏提供同一个开关，
+走同一条控制通道；登录后 LaunchAgent 拉起 App，App 再托管内核并按 autostart
+恢复隧道。开机启动路径上既有 reconcile 仍负责清理上一轮残留。

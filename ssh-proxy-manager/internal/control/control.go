@@ -163,7 +163,7 @@ func Dispatch(mgr *supervisor.Manager, version string, req Request) Response {
 				Targets:     mgr.Targets(),
 			}
 		}
-		return Response{OK: true, Rows: rows}
+		return Response{OK: true, OSAutostart: osautostart.Enabled(), Rows: rows}
 	case "logs":
 		if req.Name == "" {
 			return Response{Error: "缺少 name"}

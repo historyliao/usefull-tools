@@ -25,6 +25,8 @@ struct ControlRequest: Encodable {
     static func deleteTarget(name: String) -> ControlRequest {
         ControlRequest(cmd: "target-delete", name: name)
     }
+    static func osAutostartOn() -> ControlRequest { ControlRequest(cmd: "os-autostart-on") }
+    static func osAutostartOff() -> ControlRequest { ControlRequest(cmd: "os-autostart-off") }
 }
 
 struct ControlRow: Decodable {
@@ -38,6 +40,7 @@ struct ControlResponse: Decodable {
     var message: String?
     var version: String?
     var managerPID: Int?
+    var osAutostart: Bool?
     var rows: [ControlRow]?
     var targets: [SSHTarget]?
     var logs: [String]?
@@ -51,6 +54,7 @@ struct ControlResponse: Decodable {
         case targets
         case logs
         case managerPID = "manager_pid"
+        case osAutostart = "os_autostart"
     }
 }
 

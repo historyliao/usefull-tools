@@ -13,6 +13,7 @@ final class AppState: ObservableObject {
     @Published private(set) var busy: Set<String> = []
     @Published private(set) var status = ""
     @Published private(set) var statusIsError = false
+    @Published private(set) var osAutostart = false
     @Published var editing: ProxyDefinition?
     @Published var isCreating = false
     @Published var managingTargets = false
@@ -138,6 +139,7 @@ final class AppState: ObservableObject {
                     self.items = items
                     self.targets = targets
                     self.kernelReady = true
+                    self.osAutostart = response.osAutostart ?? false
                     if let selection = self.selection, !items.contains(where: { $0.definition.name == selection }) {
                         self.selection = items.first?.definition.name
                     } else if self.selection == nil {
@@ -176,6 +178,28 @@ final class AppState: ObservableObject {
     func startAll() {
         let names = items.filter { !$0.runtime.isActive }.map(\.definition.name)
         operateMany("start", names: names)
+    }
+
+    /// 开机自启（登录后自动恢复隧道）：写 LaunchAgent，不需要管理员权限。
+    func toggleOSAutostart() {
+        let turnOn = !osAutostart
+        work.async {
+            do {
+                let response = try self.kernel.client.call(turnOn ? .osAutostartOn() : .osAutostartOff())
+                DispatchQueue.main.async {
+                    if let enabled = response.osAutostart {
+                        self.osAutostart = enabled
+                    } else {
+                        self.osAutostart = turnOn
+                    }
+                    self.setStatus(response.message ?? "已更新开机自启", isError: false)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.setStatus(error.localizedDescription, isError: true)
+                }
+            }
+        }
     }
 
     func stopAll() {

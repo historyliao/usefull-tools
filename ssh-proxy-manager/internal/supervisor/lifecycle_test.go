@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
+	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/store"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/supervisor"
 )
 
@@ -115,6 +116,100 @@ func tunnelPID(t *testing.T, mgr *supervisor.Manager, name string) int {
 		}
 	}
 	return 0
+}
+
+func rewriteScript(t *testing.T, path, body string) {
+	t.Helper()
+	// 原子替换，避免 guard 恰好在重写过程中读到半个脚本。
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stateOf(mgr *supervisor.Manager, name string) string {
+	for _, row := range mgr.Rows() {
+		if row.Definition.Name == name {
+			return row.Runtime.State
+		}
+	}
+	return ""
+}
+
+// 自动恢复：连续失败进入 failed 后，supervisor 会周期性重试；
+// 条件恢复（脚本变好）后下一次重试成功，隧道回到 running。
+func TestFailedProxyAutoRecovery(t *testing.T) {
+	dir := t.TempDir()
+	ssh := fakeSSH(t, dir)
+	rewriteScript(t, ssh, "exit 1") // 一开始必然失败
+	mgr := newTestManager(t, dir, ssh)
+	mgr.SetRecoveryInterval(500 * time.Millisecond)
+	t.Cleanup(mgr.Shutdown)
+
+	def := sampleDefinition("recover-test")
+	def.Autostart = false
+	def.Backoff = config.Backoff{Initial: 1, Max: 1, MaxAttempts: 1}
+	if err := mgr.AddDefinition(def); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(def.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 15*time.Second, "连续失败后进入 failed", func() bool {
+		return stateOf(mgr, def.Name) == store.StateFailed
+	})
+
+	// 条件恢复：脚本改成成功的；等待恢复定时器把它拉起来。
+	rewriteScript(t, ssh, "exec sleep 3600")
+	waitFor(t, 15*time.Second, "failed 条目被自动恢复为 running", func() bool {
+		return stateOf(mgr, def.Name) == store.StateRunning && tunnelPID(t, mgr, def.Name) > 0
+	})
+
+	// 再次制造失败，验证 NotifyNetworkUp 能立即重连。
+	rewriteScript(t, ssh, "exit 1")
+	if err := mgr.Restart(def.Name); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 15*time.Second, "再次进入 failed", func() bool {
+		return stateOf(mgr, def.Name) == store.StateFailed
+	})
+	rewriteScript(t, ssh, "exec sleep 3600")
+	mgr.NotifyNetworkUp()
+	waitFor(t, 10*time.Second, "网络恢复事件立即重连", func() bool {
+		return stateOf(mgr, def.Name) == store.StateRunning && tunnelPID(t, mgr, def.Name) > 0
+	})
+}
+
+// 用户显式停止（stopped）的条目不会被网络恢复事件误拉起。
+func TestNotifyNetworkUpSkipsUserStopped(t *testing.T) {
+	dir := t.TempDir()
+	ssh := fakeSSH(t, dir)
+	mgr := newTestManager(t, dir, ssh)
+	t.Cleanup(mgr.Shutdown)
+
+	def := sampleDefinition("manual-stop")
+	def.Autostart = false
+	if err := mgr.AddDefinition(def); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(def.Name); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "进入 running", func() bool {
+		return stateOf(mgr, def.Name) == store.StateRunning
+	})
+	if err := mgr.Stop(def.Name); err != nil && !strings.Contains(err.Error(), "未运行") {
+		t.Fatal(err)
+	}
+	mgr.NotifyNetworkUp()
+	time.Sleep(500 * time.Millisecond)
+	if state := stateOf(mgr, def.Name); state != store.StateStopped {
+		t.Fatalf("用户停止的条目不应被网络恢复拉起，状态 %s", state)
+	}
 }
 
 // INV-1: manager 存活期间，隧道被打死后必须被自动拉起。

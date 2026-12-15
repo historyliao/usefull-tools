@@ -24,6 +24,10 @@ const (
 	stableResetWindow  = 30 * time.Second
 	spawnStatusTimeout = 5 * time.Second
 	defaultSSHBin      = "ssh"
+	// failed 之后不再按指数退避硬性放弃，而是进入「自动恢复」模式：
+	// 每隔 recoveryRetryInterval 再试一次，网络一恢复就立即重连。
+	// 间隔足够长，远端端口被占之类的持续故障不会形成重启风暴。
+	recoveryRetryInterval = 60 * time.Second
 )
 
 type Row struct {
@@ -59,6 +63,8 @@ type Manager struct {
 	emitter   func(store.Event)
 	closing   bool
 	closed    chan struct{}
+	// recoveryAfter 供测试缩短自动恢复间隔；0 表示用默认值。
+	recoveryAfter time.Duration
 }
 
 func New(cfgPath, statePath, eventsPath, logDir, sshBin string) (*Manager, error) {
@@ -85,6 +91,9 @@ func New(cfgPath, statePath, eventsPath, logDir, sshBin string) (*Manager, error
 		instances:   map[string]*instance{},
 		events:      make(chan store.Event, 256),
 	}
+	if m.recoveryAfter == 0 {
+		m.recoveryAfter = recoveryRetryInterval
+	}
 	for _, def := range cfg.Proxies {
 		m.instances[def.Name] = &instance{
 			def:     def,
@@ -98,6 +107,13 @@ func (m *Manager) SetEmitter(fn func(store.Event)) {
 	m.mu.Lock()
 	m.emitter = fn
 	m.mu.Unlock()
+}
+
+// SetRecoveryInterval 调整 failed 条目的自动恢复重试间隔（主要用于测试）。
+func (m *Manager) SetRecoveryInterval(d time.Duration) {
+	if d > 0 {
+		m.recoveryAfter = d
+	}
 }
 
 func (m *Manager) Events() <-chan store.Event {
@@ -783,11 +799,16 @@ func (m *Manager) handleExit(inst *instance, gen, code, signal int, cause error)
 	inst.attempts++
 	if inst.attempts > inst.def.Backoff.MaxAttempts {
 		inst.runtime.State = store.StateFailed
-		failure := fmt.Sprintf("%s（连续失败 %d 次，已停止自动重试）", message, inst.attempts-1)
+		retry := "将每分钟自动重试恢复"
+		if inst.def.Restart == config.RestartNever {
+			retry = "重启策略为 never，不再自动重试"
+		}
+		failure := fmt.Sprintf("%s（连续失败 %d 次，%s）", message, inst.attempts-1, retry)
 		inst.runtime.LastError = failure
 		m.mu.Unlock()
 		m.emit(store.Event{Name: name, Kind: "failed", Message: failure})
 		m.persist()
+		m.scheduleRecovery(inst, inst.gen)
 		return
 	}
 
@@ -806,6 +827,72 @@ func (m *Manager) handleExit(inst *instance, gen, code, signal int, cause error)
 		<-timer.C
 		_ = m.spawn(inst, token)
 	}()
+}
+
+// scheduleRecovery 在条目进入 failed 后安排一次延时的自动恢复重试；
+// 网络提前恢复时 NotifyNetworkUp 会立即重试，不等这个定时器。
+func (m *Manager) scheduleRecovery(inst *instance, gen int) {
+	if inst.def.Restart == config.RestartNever {
+		return
+	}
+	delay := m.recoveryAfter
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		<-timer.C
+		m.recoverSpawn(inst, gen)
+	}()
+}
+
+func (m *Manager) recoverSpawn(inst *instance, gen int) {
+	m.mu.Lock()
+	if m.closing || inst.gen != gen || inst.runtime.State != store.StateFailed {
+		m.mu.Unlock()
+		return
+	}
+	inst.attempts = 0
+	m.mu.Unlock()
+	m.emit(store.Event{Name: inst.def.Name, Kind: "recover", Message: "自动恢复：重试连接"})
+	_ = m.spawn(inst, gen)
+}
+
+// NotifyNetworkUp 在网络从断开恢复为可用时调用：
+// 立即重连所有 failed 状态的条目，不等周期性的恢复定时器。
+// 用户手动停止（stopped）的条目不会被拉起。
+func (m *Manager) NotifyNetworkUp() {
+	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return
+	}
+	type target struct {
+		inst *instance
+		gen  int
+		name string
+	}
+	var targets []target
+	for name, inst := range m.instances {
+		if inst.runtime.State == store.StateFailed && inst.def.Restart != config.RestartNever {
+			inst.gen++
+			inst.attempts = 0
+			targets = append(targets, target{inst: inst, gen: inst.gen, name: name})
+		}
+	}
+	m.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.name)
+	}
+	m.emit(store.Event{
+		Kind:    "recover",
+		Message: fmt.Sprintf("网络恢复，自动重连 %d 条隧道: %s", len(targets), strings.Join(names, ", ")),
+	})
+	for _, t := range targets {
+		go m.spawn(t.inst, t.gen)
+	}
 }
 
 func (m *Manager) emit(ev store.Event) {

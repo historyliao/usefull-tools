@@ -310,3 +310,37 @@ Windows 的 guard 启动 ssh 前会等 manager 写一个 go 文件：manager 先
 浏览器界面只绑定回环地址，首页要求 URL 里的随机 token，API 要求
 `X-SPM-Token` 头并拒绝跨源请求；关标签不等于退出（与 macOS 关窗口语义一致），
 界面里的「退出」走 `shutdown` 命令收走全部隧道。
+
+## 十四、自动恢复（断网重连 / 重启后恢复）
+
+自动恢复只针对故障，不违背用户意志：用户手动停止（`stopped`）的条目永远不会被
+自动拉起；`restart: never` 的条目不参与任何自动恢复。
+
+### 网络恢复
+
+运行中的 ssh 依赖 `ServerAliveInterval` 自己感知死链（约 45 秒），退出后进入既有
+退避流程。指数退避 5 次用尽进入 `failed` 后，新增两条恢复路径：
+
+1. **周期恢复**：`failed` 条目每 60 秒被重试一次（`scheduleRecovery` → `recoverSpawn`），
+   直到连上；恢复定时器带着 generation token，与用户操作/关机竞态安全；
+2. **事件恢复**：`internal/netwatch` 每 10 秒并发探测公网 IP 的 53 端口（刻意不用域名，
+   断网时 DNS 本身不可用），发现「断 → 恢复」跳变即调用 `NotifyNetworkUp`，
+   立即重连全部 `failed` 条目。
+
+60 秒间隔刻意远大于 ssh 失败耗时（`ExitOnForwardFailure` 下 1 秒内退出），
+远端端口被占这类持续故障不会形成重启风暴。恢复成功并稳定 30 秒后失败计数清零。
+
+### 开机恢复
+
+`internal/osautostart` 按平台注册登录自启（不需要管理员权限）：
+
+| 平台 | 机制 | 位置 |
+| --- | --- | --- |
+| Windows | HKCU `...\CurrentVersion\Run` 键 | `"<exe>" --no-open` |
+| macOS | LaunchAgent（RunAtLoad） | `~/Library/LaunchAgents/com.historyliao.ssh-proxy-manager.plist` |
+| Linux | XDG autostart | `~/.config/autostart/com.historyliao.ssh-proxy-manager.desktop` |
+
+`--no-open` 让开机拉起的内核静默恢复隧道（不弹浏览器）；用户之后双击 exe 时，
+`cmdWeb` 发现锁与 `ui.json` 都健在就直接打开已有界面。界面右上角的
+「开机自启」开关通过控制通道 `os-autostart-on / os-autostart-off` 命令操作，
+状态随 `snapshot` 返回。开机启动路径上既有 reconcile 仍负责清理上一轮残留。

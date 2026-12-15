@@ -10,7 +10,7 @@
     starting: "启动中",
     stopping: "停止中",
     restarting: "重连中",
-    failed: "失败",
+    failed: "失败 · 自动恢复",
   };
   const REPO_HINT = "远端端口 → 本机服务：端口开在 SSH 服务器上，真正的服务在你本机。";
   const FWD_HINT = "本机端口 → 远端服务：端口开在本机，目标的连接由远端 sshd 发起。";
@@ -33,6 +33,7 @@
     targetEditing: null,
     exiting: false,
     refreshing: false,
+    osAutostart: false,
   };
 
   async function api(req) {
@@ -84,6 +85,7 @@
       S.targets = data.targets || [];
       S.version = data.version || "";
       S.pid = data.manager_pid || 0;
+      S.osAutostart = !!data.os_autostart;
       if (S.selected && !S.rows.some((row) => row.definition.name === S.selected)) {
         S.selected = null;
         S.logName = null;
@@ -93,12 +95,34 @@
         S.logName = S.selected;
       }
       setOnline(true);
+      updateAutostartBtn();
       render();
       if (S.follow && S.logName) await refreshLogs();
     } catch (err) {
       setOnline(false, err.message);
     } finally {
       S.refreshing = false;
+    }
+  }
+
+  function updateAutostartBtn() {
+    const btn = $("btn-autostart");
+    btn.textContent = S.osAutostart ? "开机自启：开" : "开机自启：关";
+    btn.classList.toggle("on", S.osAutostart);
+    btn.title = S.osAutostart
+      ? "已开启：登录 Windows 后自动启动并重连隧道。点击关闭。"
+      : "开启后，Windows 登录时会自动启动内核并恢复隧道。";
+  }
+
+  async function toggleAutostart() {
+    const turnOn = !S.osAutostart;
+    try {
+      const data = await api({ cmd: turnOn ? "os-autostart-on" : "os-autostart-off" });
+      S.osAutostart = typeof data.os_autostart === "boolean" ? data.os_autostart : turnOn;
+      updateAutostartBtn();
+      toast(data.message || "完成");
+    } catch (err) {
+      toast(err.message, "error");
     }
   }
 
@@ -871,6 +895,7 @@
     $("btn-start-all").addEventListener("click", startAll);
     $("btn-stop-all").addEventListener("click", stopAll);
     $("btn-targets").addEventListener("click", openTargets);
+    $("btn-autostart").addEventListener("click", toggleAutostart);
     $("btn-exit").addEventListener("click", exitApp);
     $("btn-save-proxy").addEventListener("click", saveProxy);
     $("btn-add-forward").addEventListener("click", () => {

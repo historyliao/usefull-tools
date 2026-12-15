@@ -179,6 +179,7 @@ button { cursor: pointer; }
 .btn:active { transform: translateY(1px); }
 .btn.small { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
 .btn.ghost { background: transparent; }
+.btn.ghost.on { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, var(--border)); }
 .btn.primary {
   background: linear-gradient(180deg, var(--accent), var(--accent-strong));
   border-color: transparent;

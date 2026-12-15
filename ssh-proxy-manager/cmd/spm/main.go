@@ -20,13 +20,14 @@ import (
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/control"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/guard"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/logging"
+	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/netwatch"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/store"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/supervisor"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/tui"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/webui"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 type paths struct {
 	dir    string
@@ -603,6 +604,14 @@ func cmdRun(args []string) int {
 	return runHeadless(*dir, *watchStdin)
 }
 
+// startNetWatch 监视网络状态，断网恢复后立即让 supervisor 重连 failed 的隧道。
+// 返回的 cancel 在主循环退出时调用，避免 goroutine 泄漏。
+func startNetWatch(mgr *supervisor.Manager) (cancel func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go netwatch.Run(ctx, 10*time.Second, mgr.NotifyNetworkUp)
+	return cancel
+}
+
 func runHeadless(dir string, watchStdin bool) int {
 	p := resolvePaths(dir)
 	warnMissingSSH()
@@ -631,6 +640,8 @@ func runHeadless(dir string, watchStdin bool) int {
 		return exitWithError(err)
 	}
 	defer srv.Close()
+	stopNetWatch := startNetWatch(mgr)
+	defer stopNetWatch()
 
 	ctx, stop := signal.NotifyContext(context.Background(), daemonSignals()...)
 	defer stop()
@@ -680,6 +691,8 @@ func runTUI(dir string) int {
 	}
 	defer srv.Close()
 	defer mgr.Shutdown()
+	stopNetWatch := startNetWatch(mgr)
+	defer stopNetWatch()
 	return tui.Run(tui.Options{
 		Manager:  mgr,
 		LogDir:   p.logs,
@@ -792,6 +805,8 @@ func cmdWeb(args []string) int {
 		return exitWithError(err)
 	}
 	defer web.Close()
+	stopNetWatch := startNetWatch(mgr)
+	defer stopNetWatch()
 
 	if !*noOpen {
 		if err := openURL(web.URL()); err != nil {

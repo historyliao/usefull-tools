@@ -12,6 +12,7 @@ import (
 
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/config"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/logging"
+	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/osautostart"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/store"
 	"github.com/historyliao/usefull-tools/ssh-proxy-manager/internal/supervisor"
 )
@@ -41,14 +42,15 @@ type Row struct {
 }
 
 type Response struct {
-	OK         bool               `json:"ok"`
-	Error      string             `json:"error,omitempty"`
-	Message    string             `json:"message,omitempty"`
-	Version    string             `json:"version,omitempty"`
-	ManagerPID int                `json:"manager_pid,omitempty"`
-	Rows       []Row              `json:"rows,omitempty"`
-	Targets    []config.SSHTarget `json:"targets,omitempty"`
-	Logs       []string           `json:"logs,omitempty"`
+	OK          bool               `json:"ok"`
+	Error       string             `json:"error,omitempty"`
+	Message     string             `json:"message,omitempty"`
+	Version     string             `json:"version,omitempty"`
+	ManagerPID  int                `json:"manager_pid,omitempty"`
+	OSAutostart bool               `json:"os_autostart,omitempty"`
+	Rows        []Row              `json:"rows,omitempty"`
+	Targets     []config.SSHTarget `json:"targets,omitempty"`
+	Logs        []string           `json:"logs,omitempty"`
 }
 
 type Server struct {
@@ -153,11 +155,12 @@ func Dispatch(mgr *supervisor.Manager, version string, req Request) Response {
 		rows := buildRows(mgr)
 		if cmd == "snapshot" {
 			return Response{
-				OK:         true,
-				Version:    version,
-				ManagerPID: os.Getpid(),
-				Rows:       rows,
-				Targets:    mgr.Targets(),
+				OK:          true,
+				Version:     version,
+				ManagerPID:  os.Getpid(),
+				OSAutostart: osautostart.Enabled(),
+				Rows:        rows,
+				Targets:     mgr.Targets(),
 			}
 		}
 		return Response{OK: true, Rows: rows}
@@ -223,6 +226,16 @@ func Dispatch(mgr *supervisor.Manager, version string, req Request) Response {
 	case "shutdown":
 		go mgr.Shutdown()
 		return Response{OK: true, Message: "manager 正在退出"}
+	case "os-autostart-on":
+		if err := osautostart.Enable(); err != nil {
+			return Response{Error: err.Error()}
+		}
+		return Response{OK: true, Message: "已开启开机自动恢复（登录后自动启动并重连隧道）", OSAutostart: true}
+	case "os-autostart-off":
+		if err := osautostart.Disable(); err != nil {
+			return Response{Error: err.Error()}
+		}
+		return Response{OK: true, Message: "已关闭开机自动恢复", OSAutostart: false}
 	default:
 		return Response{Error: fmt.Sprintf("未知命令 %q", req.Cmd)}
 	}

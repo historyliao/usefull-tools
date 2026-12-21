@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>标签页改名</title>
+    <link rel="icon" type="image/png" href="icons/icon32.png" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="app" id="app" data-mode="loading" aria-busy="true">
+      <header class="header">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon48.png" alt="" width="42" height="42" />
+          <div class="brand-copy">
+            <p class="eyebrow">TAB RENAMER</p>
+            <h1>标签页改名</h1>
+          </div>
+        </div>
+        <span class="local-badge" title="名称只保存在当前浏览器会话中">
+          <span class="local-dot" aria-hidden="true"></span>
+          仅本机
+        </span>
+      </header>
+
+      <section class="current-tab" aria-label="当前标签页">
+        <div class="favicon-box" aria-hidden="true">
+          <img id="favicon" alt="" referrerpolicy="no-referrer" hidden />
+          <svg id="faviconFallback" class="favicon-fallback" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4.5" width="18" height="15.5" rx="4" fill="currentColor" opacity=".14" />
+            <path
+              d="M7.4 9.8h9.2"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+            />
+            <path d="M7.4 14h5.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".55" />
+          </svg>
+        </div>
+        <div class="current-copy">
+          <div class="current-meta">
+            <span class="section-label">当前标签页</span>
+            <span class="renamed-badge" id="renamedBadge" hidden>
+              <svg viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="m2.4 6.2 2.3 2.3 4.9-5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              自定义名称
+            </span>
+          </div>
+          <p class="original-title" id="originalTitle">正在读取当前标签页…</p>
+        </div>
+      </section>
+
+      <div class="notice" id="notice" role="alert" hidden>
+        <svg class="notice-icon" viewBox="0 0 20 20" aria-hidden="true">
+          <path
+            d="M10 2.8 18 17H2L10 2.8Z"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M10 8v4.2M10 14.6v.2"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+          />
+        </svg>
+        <p id="noticeText"></p>
+      </div>
+
+      <form class="rename-form" id="renameForm" novalidate>
+        <div class="field-label-row">
+          <label class="field-label" for="titleInput">标签页名称</label>
+          <span class="counter" id="counter" aria-hidden="true">0 / 80</span>
+        </div>
+
+        <div class="input-shell">
+          <input
+            class="title-input"
+            id="titleInput"
+            name="title"
+            type="text"
+            placeholder="例如：周报 · 项目看板"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            enterkeyhint="done"
+            aria-describedby="inputHint actionStatus"
+            disabled
+          />
+          <button class="clear-button" id="clearButton" type="button" aria-label="清空名称" title="清空" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="m4.3 4.3 7.4 7.4m0-7.4-7.4 7.4"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <p class="input-hint" id="inputHint">刷新或同源跳转后仍会保留，跨站后自动恢复原标题。</p>
+
+        <div class="actions">
+          <button class="button button-primary" id="saveButton" type="submit" disabled>
+            <span id="saveButtonText">应用名称</span>
+            <svg class="button-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M2.5 8h10M8.7 4l4 4-4 4"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button class="button button-quiet" id="resetButton" type="button" disabled>恢复原标题</button>
+        </div>
+      </form>
+
+      <p class="status" id="actionStatus" role="status" aria-live="polite"></p>
+
+      <footer class="footer">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="3" y="7" width="10" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <path
+            d="M5.3 7V5.2a2.7 2.7 0 0 1 5.4 0V7"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span>只修改当前标签标题，不上传任何数据</span>
+      </footer>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

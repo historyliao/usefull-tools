@@ -1,0 +1,14 @@
+{
+  "name": "tab-renamer-chrome",
+  "version": "0.2.0",
+  "private": true,
+  "description": "给当前 Chrome 标签页改名，支持标签栏右键菜单，刷新或同源跳转后仍会保留自定义名称。",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:e2e": "node test/e2e.mjs"
+  }
+}

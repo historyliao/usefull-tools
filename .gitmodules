@@ -1,0 +1,18 @@
+[submodule "md-viewer-chrome"]
+	path = md-viewer-chrome
+	url = ../md-viewer-chrome.git
+[submodule "tab-renamer-chrome"]
+	path = tab-renamer-chrome
+	url = ../tab-renamer-chrome.git
+[submodule "page-marker-chrome"]
+	path = page-marker-chrome
+	url = ../page-marker-chrome.git
+[submodule "ssh-proxy-manager"]
+	path = ssh-proxy-manager
+	url = ../ssh-proxy-manager.git
+[submodule "ssh-mount-manager"]
+	path = ssh-mount-manager
+	url = ../ssh-mount-manager.git
+[submodule "nsenter"]
+	path = nsenter
+	url = ../nsenter.git
